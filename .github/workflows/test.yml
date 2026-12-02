@@ -1,0 +1,60 @@
+name: test
+
+# Run the test suite on every pull request and on pushes to main.
+#
+# Two axes:
+# - every Python version requires-python allows, with the newest websockets
+#   pip resolves for it;
+# - the websockets majors the stream code branches on (it passes the bearer
+#   as extra_headers on the legacy client and additional_headers on the new
+#   one, picked from the connect() signature), on one Python version.
+#
+# The tests start a fake Grupr hub on localhost and need no network beyond
+# pip and no secrets.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: python ${{ matrix.python }} / websockets ${{ matrix.websockets }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ['3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
+        # 'latest' is a real matrix value, so each pinned entry below becomes a
+        # job of its own instead of being merged into the python 3.12 job.
+        websockets: ['latest']
+        include:
+          - python: '3.12'
+            websockets: '12.0'
+          - python: '3.12'
+            websockets: '13.1'
+          - python: '3.12'
+            websockets: '14.2'
+          - python: '3.12'
+            websockets: '16.0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install --upgrade pip
+      - run: python -m pip install -e ".[dev]"
+      - if: matrix.websockets != 'latest'
+        run: python -m pip install "websockets==${{ matrix.websockets }}"
+      - run: python -c "import sys, websockets, httpx; print(sys.version.split()[0], 'websockets', websockets.__version__, 'httpx', httpx.__version__)"
+      - run: python -m pytest -q
