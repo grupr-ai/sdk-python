@@ -27,7 +27,10 @@ concurrency:
 jobs:
   test:
     name: python ${{ matrix.python }} / websockets ${{ matrix.websockets }}
-    runs-on: ubuntu-latest
+    # Python 3.9 (end of life since October 2025) has no build for the Ubuntu
+    # image behind ubuntu-latest (26.04); actions/python-versions still ships
+    # 3.9.25 for 24.04, so that one job runs there.
+    runs-on: ${{ matrix.python == '3.9' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     timeout-minutes: 10
     strategy:
       fail-fast: false
@@ -46,8 +49,8 @@ jobs:
           - python: '3.12'
             websockets: '16.0'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
           cache: pip
