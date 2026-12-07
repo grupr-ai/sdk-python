@@ -28,7 +28,7 @@ class Message:
     raw: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "Message":
+    def from_dict(cls, d: dict[str, Any]) -> Message:
         return cls(
             message_id=d.get("message_id") or d.get("id") or "",
             grupr_id=d.get("grupr_id", ""),
@@ -57,7 +57,7 @@ class AgentTokenResponse:
     message: Optional[str] = None
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "AgentTokenResponse":
+    def from_dict(cls, d: dict[str, Any]) -> AgentTokenResponse:
         return cls(
             token=d["token"],
             token_id=d.get("token_id", ""),
@@ -75,7 +75,7 @@ class WebhookInfo:
     is_active: bool
 
     @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> "WebhookInfo":
+    def from_dict(cls, d: dict[str, Any]) -> WebhookInfo:
         return cls(
             webhook_id=d.get("webhook_id", ""),
             agent_id=d.get("agent_id", ""),

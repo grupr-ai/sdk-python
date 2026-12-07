@@ -61,3 +61,21 @@ jobs:
         run: python -m pip install "websockets==${{ matrix.websockets }}"
       - run: python -c "import sys, websockets, httpx; print(sys.version.split()[0], 'websockets', websockets.__version__, 'httpx', httpx.__version__)"
       - run: python -m pytest -q
+
+  lint:
+    name: ruff + mypy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: python -m pip install --upgrade pip
+      # Pinned, so a new ruff or mypy release cannot turn main red by itself.
+      # Bump them on purpose, in a PR, and fix what the new version finds.
+      - run: python -m pip install -e ".[dev]" "ruff==0.17.6" "mypy==2.4.1"
+      - run: python -m ruff check .
+      - run: python -m mypy grupr
