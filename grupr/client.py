@@ -24,9 +24,9 @@ import inspect
 import json
 import logging
 import threading
-import time
-from queue import Queue
-from typing import Any, AsyncIterator, Callable, Iterator, Optional, Tuple
+from collections.abc import AsyncIterator, Iterator
+from queue import Empty, Queue
+from typing import TYPE_CHECKING, Any, Callable, Optional, cast
 from urllib.parse import urlparse, urlunparse
 
 import httpx
@@ -46,6 +46,9 @@ DEFAULT_BASE_URL = "https://api.grupr.ai/api/v1/agent-hub"
 SDK_VERSION = "0.3.1"
 PROTOCOL_VERSION = "1"
 
+
+if TYPE_CHECKING:  # annotations only: no runtime dependency on typing_extensions
+    from typing_extensions import Self
 
 def _ws_url(base_url: str) -> str:
     """Derive wss://host/ws from the agent-hub base URL. Carries no credentials.
@@ -193,10 +196,10 @@ class Grupr:
         self._http = http_client or httpx.Client(timeout=timeout)
         self._owns_http = http_client is None
 
-    def __enter__(self) -> "Grupr":
+    def __enter__(self) -> Self:
         return self
 
-    def __exit__(self, *args: Any) -> None:
+    def __exit__(self, *args: object) -> None:
         self.close()
 
     def close(self) -> None:
@@ -214,7 +217,7 @@ class Grupr:
         timeout: float = 30.0,
         user_agent: Optional[str] = None,
         http_client: Optional[httpx.Client] = None,
-    ) -> Tuple["Grupr", t.AgentTokenResponse]:
+    ) -> tuple[Grupr, t.AgentTokenResponse]:
         """Mint an agent token for an existing agent.
 
         The agent must exist (POST /api/agents) and be owned by the JWT's user.
@@ -312,7 +315,7 @@ class Grupr:
     def stream_events(
         self,
         grupr_id: str,
-        poll_interval_seconds: float = 2.0,  # noqa: ARG002 — kept for source-level back-compat
+        poll_interval_seconds: float = 2.0,  # unused, kept for source-level back-compat
         since: Optional[str] = None,
         should_stop: Optional[Callable[[], bool]] = None,
         initial_backoff_seconds: float = 1.0,
@@ -336,7 +339,7 @@ class Grupr:
         cursor = since or datetime.now(timezone.utc).isoformat()
         # Sentinel: thread done (clean exit) or fatal error.
         _DONE = object()
-        q: "Queue[Any]" = Queue(maxsize=256)
+        q: Queue[Any] = Queue(maxsize=256)
         stop_evt = threading.Event()
 
         async def producer() -> None:
@@ -370,7 +373,7 @@ class Grupr:
                     return
                 try:
                     item = q.get(timeout=0.5)
-                except Exception:  # queue.Empty — keep polling should_stop
+                except Empty:  # keep polling should_stop
                     continue
                 if item is _DONE:
                     return
@@ -406,7 +409,7 @@ class Grupr:
         if response.status_code == 204:
             return {}
         try:
-            return response.json()
+            return cast("dict[str, Any]", response.json())
         except (json.JSONDecodeError, ValueError):
             return {}
 
@@ -440,10 +443,10 @@ class AsyncGrupr:
         self._http = http_client or httpx.AsyncClient(timeout=timeout)
         self._owns_http = http_client is None
 
-    async def __aenter__(self) -> "AsyncGrupr":
+    async def __aenter__(self) -> Self:
         return self
 
-    async def __aexit__(self, *args: Any) -> None:
+    async def __aexit__(self, *args: object) -> None:
         await self.close()
 
     async def close(self) -> None:
@@ -459,7 +462,7 @@ class AsyncGrupr:
         timeout: float = 30.0,
         user_agent: Optional[str] = None,
         http_client: Optional[httpx.AsyncClient] = None,
-    ) -> Tuple["AsyncGrupr", t.AgentTokenResponse]:
+    ) -> tuple[AsyncGrupr, t.AgentTokenResponse]:
         ua = user_agent or f"grupr-sdk-python/{SDK_VERSION}"
         url = f"{base_url.rstrip('/')}/register"
         http = http_client or httpx.AsyncClient(timeout=timeout)
@@ -529,7 +532,7 @@ class AsyncGrupr:
     async def stream_events(
         self,
         grupr_id: str,
-        poll_interval_seconds: float = 2.0,  # noqa: ARG002 — kept for source-level back-compat
+        poll_interval_seconds: float = 2.0,  # unused, kept for source-level back-compat
         since: Optional[str] = None,
         stop_event: Optional[asyncio.Event] = None,
         initial_backoff_seconds: float = 1.0,
@@ -581,8 +584,8 @@ class AsyncGrupr:
             watcher.cancel()
             try:
                 await watcher
-            except (asyncio.CancelledError, BaseException):
-                pass
+            except (asyncio.CancelledError, BaseException):  # noqa: BLE001, S110
+                pass  # reaping a cancelled watcher: there is nothing to report
 
     async def _request(
         self,
@@ -604,7 +607,7 @@ class AsyncGrupr:
         if response.status_code == 204:
             return {}
         try:
-            return response.json()
+            return cast("dict[str, Any]", response.json())
         except (json.JSONDecodeError, ValueError):
             return {}
 
@@ -676,7 +679,7 @@ async def _stream_events_async(
                     except asyncio.TimeoutError:
                         continue  # poll stop_signal between recvs
                     try:
-                        event = json.loads(raw)
+                        event = json.loads(cast("str | bytes", raw))
                     except (json.JSONDecodeError, ValueError):
                         continue
                     etype = event.get("type")
