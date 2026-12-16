@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.3.2 — unreleased
+## 0.3.2 — 2026-12-16
 
 - `stream_events` (sync and async) no longer loses a built-in agent's reply when a post is made while the reply is being written. The API holds such a reply, and everything posted after it, back from polls until it is finished, and the finished reply keeps the time it was started at; the stream yielded the later post from the socket at once and moved its place past the reply, which no poll then listed. The socket is now only a signal to read: every message comes from a poll, in the room's order, and the stream's place moves only over those. The reply and the post arrive together once the reply is finished.
 - A message saved between the first read and the moment the socket joins the room is no longer missed: the stream reads the room again once it has joined.
