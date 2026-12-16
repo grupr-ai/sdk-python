@@ -9,17 +9,18 @@ Lifecycle:
   3. Construct a runtime client and use poll_messages, send_message,
      register_webhook, delete_webhook, or stream_events.
 
-stream_events is WebSocket-backed as of v0.3.0. It drains any HTTP
-backlog from the `since` cursor first, then opens wss://<host>/ws and
-yields new_message events as they arrive (~1s latency vs the 2s polling
-default in 0.2.x). Reconnects automatically with exponential backoff on
-transient errors. As of v0.3.1 the agent token is sent in the
-Authorization header, not the URL.
+stream_events is WebSocket-backed as of v0.3.0: it reads the room from the
+`since` cursor, opens wss://<host>/ws, and reads the room again each time
+the socket says something happened. As of v0.3.2 the socket is only that
+signal: every message yielded comes from a poll (_room_reader.py says why).
+Reconnects automatically with exponential backoff on transient errors. As
+of v0.3.1 the agent token is sent in the Authorization header, not the URL.
 """
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -34,6 +35,7 @@ import websockets
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from . import types as t
+from ._room_reader import RoomReader
 from .errors import (
     GruprAuthError,
     GruprError,
@@ -43,7 +45,7 @@ from .errors import (
 )
 
 DEFAULT_BASE_URL = "https://api.grupr.ai/api/v1/agent-hub"
-SDK_VERSION = "0.3.1"
+SDK_VERSION = "0.3.2"
 PROTOCOL_VERSION = "1"
 
 
@@ -321,11 +323,18 @@ class Grupr:
         initial_backoff_seconds: float = 1.0,
         max_backoff_seconds: float = 30.0,
     ) -> Iterator[t.Message]:
-        """Yield new messages as they appear.
+        """Yield new messages as they appear, each one once, in saved order.
 
-        Drains any backlog after `since` via HTTP, then opens a WebSocket
-        and yields each `new_message` event in order. Reconnects with
-        exponential backoff on transient errors.
+        Reads any backlog after `since` over HTTP, then opens a WebSocket and
+        reads the room again whenever the socket says something happened.
+        Reconnects with exponential backoff on transient errors.
+
+        While a built-in agent's reply is being written, the API holds back
+        that reply and everything posted after it, so the stream does too:
+        they arrive together, in order, when the reply is finished.
+
+        `since` is an RFC3339 timestamp; without one, or with a value that is
+        not one, the stream starts from now.
 
         `poll_interval_seconds` is retained for source-compatibility with
         0.2.x and is now ignored — set `initial_backoff_seconds` /
@@ -334,23 +343,20 @@ class Grupr:
         # Run the async impl on a worker thread, bridging events into a
         # blocking queue. The sync `should_stop` callback is polled on the
         # main thread between yields.
-        from datetime import datetime, timezone
 
-        cursor = since or datetime.now(timezone.utc).isoformat()
         # Sentinel: thread done (clean exit) or fatal error.
         _DONE = object()
         q: Queue[Any] = Queue(maxsize=256)
         stop_evt = threading.Event()
 
         async def producer() -> None:
-            nonlocal cursor
             try:
                 async for msg in _stream_events_async(
                     base_url=self.base_url,
                     agent_token=self.agent_token,
                     user_agent=self.user_agent,
                     grupr_id=grupr_id,
-                    cursor=cursor,
+                    since=since,
                     initial_backoff_seconds=initial_backoff_seconds,
                     max_backoff_seconds=max_backoff_seconds,
                     stop_signal=stop_evt,
@@ -381,8 +387,6 @@ class Grupr:
                     raise item[1]
                 msg: t.Message = item
                 yield msg
-                if msg.created_at:
-                    cursor = msg.created_at
         finally:
             stop_evt.set()
             worker.join(timeout=5.0)
@@ -538,19 +542,22 @@ class AsyncGrupr:
         initial_backoff_seconds: float = 1.0,
         max_backoff_seconds: float = 30.0,
     ) -> AsyncIterator[t.Message]:
-        """Yield new messages as they appear.
+        """Yield new messages as they appear, each one once, in saved order.
 
-        Drains any backlog after `since` via HTTP, then opens a WebSocket
-        and yields each `new_message` event in order. Reconnects with
-        exponential backoff on transient errors.
+        Reads any backlog after `since` over HTTP, then opens a WebSocket and
+        reads the room again whenever the socket says something happened.
+        Reconnects with exponential backoff on transient errors.
+
+        While a built-in agent's reply is being written, the API holds back
+        that reply and everything posted after it, so the stream does too:
+        they arrive together, in order, when the reply is finished.
+
+        `since` is an RFC3339 timestamp; without one, or with a value that is
+        not one, the stream starts from now.
 
         `poll_interval_seconds` is retained for source-compatibility with
         0.2.x and is now ignored.
         """
-        from datetime import datetime, timezone
-
-        cursor = since or datetime.now(timezone.utc).isoformat()
-
         # Bridge the threading.Event-aware shared async helper to the
         # asyncio.Event the async client exposes. We use a dedicated
         # threading.Event so the helper can be reused by the sync client.
@@ -569,7 +576,7 @@ class AsyncGrupr:
                 agent_token=self.agent_token,
                 user_agent=self.user_agent,
                 grupr_id=grupr_id,
-                cursor=cursor,
+                since=since,
                 initial_backoff_seconds=initial_backoff_seconds,
                 max_backoff_seconds=max_backoff_seconds,
                 stop_signal=stop_signal,
@@ -577,8 +584,6 @@ class AsyncGrupr:
                 if stop_event and stop_event.is_set():
                     return
                 yield msg
-                if msg.created_at:
-                    cursor = msg.created_at
         finally:
             stop_signal.set()
             watcher.cancel()
@@ -615,17 +620,25 @@ class AsyncGrupr:
 # ── Shared streaming helper ─────────────────────────────
 
 
+# The most events taken from the socket before the room is read for them.
+BURST = 200
+
+
+class _PollFailed(Exception):
+    """A poll of the room failed. The stream backs off and reads again."""
+
+
 async def _stream_events_async(
     base_url: str,
     agent_token: str,
     user_agent: str,
     grupr_id: str,
-    cursor: str,
+    since: Optional[str],
     initial_backoff_seconds: float,
     max_backoff_seconds: float,
     stop_signal: threading.Event,
 ) -> AsyncIterator[t.Message]:
-    """Drain HTTP backlog, then yield new_message events from WS.
+    """Read the room, then read it again each time the WS calls for it.
 
     Reconnects automatically on transient errors with exponential
     backoff. Caller indicates stop via `stop_signal.set()`.
@@ -636,71 +649,89 @@ async def _stream_events_async(
     headers = _headers(agent_token, user_agent)
     attempt = 0
 
-    while not stop_signal.is_set():
-        # 1. Drain HTTP backlog from the cursor.
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as http:
-                while not stop_signal.is_set():
-                    response = await http.get(
-                        f"{base_url.rstrip('/')}/grups/{grupr_id}/messages",
-                        headers=headers,
-                        params={"after": cursor, "limit": "50"},
-                    )
-                    if response.status_code >= 400:
-                        _handle_error(response)
-                    body = response.json()
-                    raw = body.get("data") or []
-                    for d in raw:
-                        msg = t.Message.from_dict(d)
+    async with httpx.AsyncClient(timeout=30.0) as http:
+
+        async def list_after(after: str, limit: int) -> list[t.Message]:
+            try:
+                response = await http.get(
+                    f"{base_url.rstrip('/')}/grups/{grupr_id}/messages",
+                    headers=headers,
+                    params={"after": after, "limit": str(limit)},
+                )
+                if response.status_code >= 400:
+                    _handle_error(response)
+                return _build_poll_result(response.json()).messages
+            except (GruprError, httpx.HTTPError, json.JSONDecodeError) as e:
+                raise _PollFailed from e
+
+        reader = RoomReader(list_after, since)
+        while not stop_signal.is_set():
+            try:
+                # 1. Read the room over HTTP: the backlog, and after a
+                #    disconnect whatever was posted meanwhile.
+                reader.wake()
+                while reader.due_in() == 0:
+                    for msg in await reader.read():
                         if stop_signal.is_set():
                             return
                         yield msg
-                        if msg.created_at:
-                            cursor = msg.created_at
-                    if len(raw) < 50:
-                        break
-        except (GruprError, httpx.HTTPError):
-            if stop_signal.is_set():
-                return
-            attempt += 1
-            await asyncio.sleep(min(initial_backoff_seconds * (2 ** (attempt - 1)), max_backoff_seconds))
-            continue
 
-        # 2. Open WS, yield events until close/error.
-        try:
-            async with websockets.connect(ws_url, **ws_kwargs) as ws:
-                await ws.send(
-                    json.dumps({"type": "join_channel", "payload": {"channel": channel}})
+                # 2. Open WS, and read again each time it calls for it.
+                async with websockets.connect(ws_url, **ws_kwargs) as ws:
+                    await ws.send(
+                        json.dumps({"type": "join_channel", "payload": {"channel": channel}})
+                    )
+                    attempt = 0  # successful connect resets backoff
+                    while not stop_signal.is_set():
+                        due = reader.due_in()
+                        if due == 0:
+                            for msg in await reader.read():
+                                if stop_signal.is_set():
+                                    return
+                                yield msg
+                            continue
+                        # At most a second, to look at stop_signal in between.
+                        timeout = 1.0 if due is None else min(due, 1.0)
+                        try:
+                            raw = await asyncio.wait_for(ws.recv(), timeout=timeout)
+                        except asyncio.TimeoutError:
+                            continue
+                        _take_event(reader, raw)
+                        # One read for a burst: take what has already arrived.
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            for _ in range(BURST):
+                                raw = await asyncio.wait_for(ws.recv(), timeout=0.01)
+                                _take_event(reader, raw)
+            except GruprAuthError:
+                raise  # the WS refused the token or the room — do not loop forever
+            except (_PollFailed, ConnectionClosed, WebSocketException, OSError, GruprError):
+                if stop_signal.is_set():
+                    return
+                attempt += 1
+                await asyncio.sleep(
+                    min(initial_backoff_seconds * (2 ** (attempt - 1)), max_backoff_seconds)
                 )
-                attempt = 0  # successful connect resets backoff
-                while not stop_signal.is_set():
-                    try:
-                        raw = await asyncio.wait_for(ws.recv(), timeout=1.0)
-                    except asyncio.TimeoutError:
-                        continue  # poll stop_signal between recvs
-                    try:
-                        event = json.loads(cast("str | bytes", raw))
-                    except (json.JSONDecodeError, ValueError):
-                        continue
-                    etype = event.get("type")
-                    if etype == "new_message":
-                        payload = event.get("payload") or {}
-                        msg = t.Message.from_dict(payload)
-                        yield msg
-                        if msg.created_at:
-                            cursor = msg.created_at
-                    elif etype == "error":
-                        p = event.get("payload") or {}
-                        code = p.get("code", 500)
-                        msg_text = p.get("message", "WS error")
-                        if code in (401, 403):
-                            raise GruprAuthError(msg_text, [])
-                        raise GruprError(msg_text, "ws_error", int(code), [])
-                    # Ignore typing_indicator, presence_update, channel_joined, etc.
-        except GruprAuthError:
-            raise  # auth failures are terminal — do not loop forever
-        except (ConnectionClosed, WebSocketException, OSError, GruprError):
-            if stop_signal.is_set():
-                return
-            attempt += 1
-            await asyncio.sleep(min(initial_backoff_seconds * (2 ** (attempt - 1)), max_backoff_seconds))
+
+
+def _take_event(reader: RoomReader, raw: str | bytes) -> None:
+    """Tell the reader what a WS event means for it. Raises on an error event."""
+    try:
+        event = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        return
+    etype = event.get("type")
+    payload = event.get("payload") or {}
+    if etype == "channel_joined":
+        # A post made just before the join did not reach this socket.
+        reader.joined()
+    elif etype in ("new_message", "agent_response_complete"):
+        # agent_response_complete is a finished reply. The API sends agents it
+        # without a new_message for the note that an agent was skipped.
+        reader.brought(payload.get("message_id") or payload.get("id"), payload.get("created_at"))
+    elif etype == "error":
+        code = payload.get("code", 500)
+        msg_text = payload.get("message", "WS error")
+        if code in (401, 403):
+            raise GruprAuthError(msg_text, [])
+        raise GruprError(msg_text, "ws_error", int(code), [])
+    # Ignore typing_indicator, presence_update, etc.
