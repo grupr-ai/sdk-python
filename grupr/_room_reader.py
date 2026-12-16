@@ -87,8 +87,11 @@ class RoomReader:
         self._at_cursor: set[str] = set()
         # The messages handed out that were saved at or before the start.
         self._early: set[str] = set()
-        # The last messages handed out, whatever their times (in order).
-        self._recent: dict[str, None] = {}
+        # The last messages handed out, whatever their times (in order), with
+        # those times.
+        self._recent: dict[str, Optional[str]] = {}
+        # The newest time among those no longer remembered in _recent.
+        self._forgotten = ""
         self._owed: dict[str, _Owed] = {}
         self._read_now = False
         # Read strictly after the cursor's time (see read).
@@ -121,8 +124,11 @@ class RoomReader:
         ):
             return
         key = time_key(created_at) if created_at else None
-        if key is None and message_id in self._owed:
-            key = self._owed[message_id].key
+        if message_id in self._owed:
+            key = key or self._owed[message_id].key
+        elif key is not None and self._start < key <= self._forgotten:
+            # From before what is remembered: most likely handed out long ago.
+            return
         self._owed[message_id] = _Owed(key, self._now())
         self._misses = 0
 
@@ -246,9 +252,10 @@ class RoomReader:
         elif key == self._cursor_key:
             self._at_cursor.add(m.message_id)
         self._owed.pop(m.message_id, None)
-        self._recent[m.message_id] = None
+        self._recent[m.message_id] = key
         if len(self._recent) > REMEMBERED:
-            del self._recent[next(iter(self._recent))]
+            forgotten = self._recent.pop(next(iter(self._recent)))
+            self._forgotten = max(self._forgotten, forgotten or "")
 
     def _settle(self) -> None:
         """After a read: forget what no later poll can list, and set the retry.

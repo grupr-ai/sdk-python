@@ -106,6 +106,19 @@ async def test_a_reply_still_being_written_is_handed_out_only_once_finished() ->
 
 
 @pytest.mark.asyncio
+async def test_nothing_twice_when_events_come_after_a_thousand_others() -> None:
+    room = Room()
+    times = [at(f"01.{i:06}") for i in range(1300)]
+    for i, when in enumerate(times):
+        room.page = [msg(f"m{i}", when)]
+        room.reader.wake()
+        assert await room.read() == [f"m{i}"]
+    for i, when in enumerate(times):
+        room.reader.brought(f"m{i}", when)
+    assert room.reader.due_in() is None
+
+
+@pytest.mark.asyncio
 async def test_gives_up_on_a_reply_no_longer_listed() -> None:
     room = Room()
     room.page = [msg("reply", at("05"), writing=True), msg("post", at("06"))]
