@@ -5,15 +5,15 @@ from __future__ import annotations
 import pytest
 
 from grupr import Message
-from grupr._room_reader import OWED_FOR, RoomReader, just_before, time_key
+from grupr._room_reader import CHECKS_AFTER_JOIN, OWED_FOR, RoomReader, just_before, time_key
 
 
 def at(s: str) -> str:
     return f"2026-12-16T12:00:{s}Z"
 
 
-def msg(id: str, created_at: str) -> Message:
-    return Message(message_id=id, grupr_id="", content="", created_at=created_at)
+def msg(id: str, created_at: str, writing: bool = False) -> Message:
+    return Message.from_dict({"id": id, "created_at": created_at, "is_streaming": writing})
 
 
 class Room:
@@ -68,16 +68,67 @@ async def test_something_new_is_read_at_once_and_restarts_the_intervals() -> Non
 
 
 @pytest.mark.asyncio
-async def test_stops_asking_for_a_message_the_room_has_moved_past() -> None:
+async def test_asks_once_at_its_own_time_for_a_message_the_room_has_moved_past() -> None:
     room = Room()
     room.reader.brought("hidden", at("05"))
     await room.read()
     room.page = [msg("next", at("06"))]
     room.reader.brought("next", at("06"))
     assert await room.read() == ["next"]
+    assert room.reader.due_in() == 0
+    assert await room.read() == []
+    assert room.reader.due_in() is None
+
+    # Its save began before that of `next`, and ended after it.
+    room.page = [msg("late", at("05.5")), msg("next", at("06"))]
+    room.reader.brought("late", at("05.5"))
+    assert await room.read() == ["late"]
     assert room.reader.due_in() is None
     room.reader.brought("late", at("05.5"))
     assert room.reader.due_in() is None
+
+
+@pytest.mark.asyncio
+async def test_a_reply_still_being_written_is_handed_out_only_once_finished() -> None:
+    room = Room()
+    room.page = [msg("reply", at("05"), writing=True), msg("post", at("06"))]
+    room.reader.brought("post", at("06"))
+    assert await room.read() == ["post"]
+    for _ in range(100):
+        room.clock += room.reader.due_in() or 0
+        assert await room.read() == []
+    assert room.clock > OWED_FOR  # owed for as long as it is being written
+    room.page = [msg("reply", at("05")), msg("post", at("06"))]
+    room.reader.brought("reply", None)  # an event that gives no time
+    assert room.reader.due_in() == 0
+    assert await room.read() == ["reply"]
+    assert room.reader.due_in() is None
+
+
+@pytest.mark.asyncio
+async def test_gives_up_on_a_reply_no_longer_listed() -> None:
+    room = Room()
+    room.page = [msg("reply", at("05"), writing=True), msg("post", at("06"))]
+    room.reader.brought("post", at("06"))
+    await room.read()
+    room.page = [msg("post", at("06"))]
+    room.clock += room.reader.due_in() or 0
+    assert await room.read() == []
+    assert room.reader.due_in() is None
+
+
+@pytest.mark.asyncio
+async def test_reads_again_three_times_after_a_join() -> None:
+    room = Room()
+    room.reader.joined()
+    assert room.reader.due_in() == 0
+    await room.read()
+    reads: list[float] = []
+    while (due := room.reader.due_in()) is not None:
+        room.clock += due
+        reads.append(room.clock)
+        await room.read()
+    assert reads == list(CHECKS_AFTER_JOIN)
 
 
 @pytest.mark.asyncio

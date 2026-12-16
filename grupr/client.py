@@ -20,6 +20,7 @@ of v0.3.1 the agent token is sent in the Authorization header, not the URL.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 import logging
@@ -619,6 +620,10 @@ class AsyncGrupr:
 # ── Shared streaming helper ─────────────────────────────
 
 
+# The most events taken from the socket before the room is read for them.
+BURST = 200
+
+
 class _PollFailed(Exception):
     """A poll of the room failed. The stream backs off and reads again."""
 
@@ -692,6 +697,11 @@ async def _stream_events_async(
                         except asyncio.TimeoutError:
                             continue
                         _take_event(reader, raw)
+                        # One read for a burst: take what has already arrived.
+                        with contextlib.suppress(asyncio.TimeoutError):
+                            for _ in range(BURST):
+                                raw = await asyncio.wait_for(ws.recv(), timeout=0.01)
+                                _take_event(reader, raw)
             except GruprAuthError:
                 raise  # the WS refused the token or the room — do not loop forever
             except (_PollFailed, ConnectionClosed, WebSocketException, OSError, GruprError):
@@ -713,7 +723,7 @@ def _take_event(reader: RoomReader, raw: str | bytes) -> None:
     payload = event.get("payload") or {}
     if etype == "channel_joined":
         # A post made just before the join did not reach this socket.
-        reader.wake()
+        reader.joined()
     elif etype in ("new_message", "agent_response_complete"):
         # agent_response_complete is a finished reply. The API sends agents it
         # without a new_message for the note that an agent was skipped.

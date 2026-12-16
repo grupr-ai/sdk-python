@@ -243,6 +243,35 @@ async def test_polls_only_when_something_happened(api: FakeGruprApi) -> None:
         assert len(api.polls) == 3
 
 
+@pytest.mark.asyncio
+async def test_a_post_whose_save_ended_after_that_of_a_later_one(api: FakeGruprApi) -> None:
+    async with follow(api) as got:
+        await settled(api)
+        api.post("p", at("11"))
+        await until("p", lambda: len(got) >= 1)
+        api.post("r", at("10.9"))
+        await until("r", lambda: len(got) >= 2)
+        api.push("p")
+        api.push("r")
+        api.post("q", at("12"))
+        await until("q", lambda: len(got) >= 3)
+        assert got == ["p", "r", "q"]
+
+
+@pytest.mark.asyncio
+async def test_reads_once_for_a_burst(api: FakeGruprApi) -> None:
+    async with follow(api) as got:
+        await settled(api)
+        for i in range(1, 31):
+            api.save(f"m{i}", at(f"{i:02}"))
+        before = len(api.polls)
+        for i in range(1, 31):
+            api.push(f"m{i}")
+        await until("the burst", lambda: len(got) >= 30)
+        assert len(got) == 30
+        assert len(api.polls) - before <= 5
+
+
 def test_the_sync_stream_follows_the_same_rule(api: FakeGruprApi) -> None:
     api.save("first", at("01"))
     api.save("reply", at("02"), streaming=True)
